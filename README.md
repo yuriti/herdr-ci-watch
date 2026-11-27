@@ -45,7 +45,7 @@ cd herdr-ci-watch
 ./install.sh
 ```
 
-`install.sh` links `mod/ci-watch` into `~/.config/herdr-app/mods/` and `bin/*` into `~/.local/bin/`, then prints the
+`install.sh` links `mods/ci-watch` into `~/.config/herdr-app/mods/` and `bin/*` into `~/.local/bin/`, then prints the
 hook snippets for Claude Code and Codex. Add the block to your layout's sidebar column, for example:
 
 ```json

@@ -20,7 +20,7 @@ link() {  # link <source> <target>
   fi
 }
 
-link "$root/mod/ci-watch" "$HOME/.config/herdr-app/mods/ci-watch"
+link "$root/mods/ci-watch" "$HOME/.config/herdr-app/mods/ci-watch"
 for file in "$root"/bin/*; do
   link "$file" "$HOME/.local/bin/$(basename "$file")"
 done

@@ -37,3 +37,5 @@ config.local.json
 .env
 .env.*
 !.env.example
+*.orig
+*.rej
