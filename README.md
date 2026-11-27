@@ -5,6 +5,8 @@
 
 Unofficial; not affiliated with Herdr.
 
+For the Herdr mod gallery (herdr.dev/mods), see [RECIPE.md](RECIPE.md).
+
 ## What it is
 
 Agents push branches, open PRs/MRs and then often move on before CI finishes. CI Watch keeps one list of all of that
