@@ -4,7 +4,7 @@
 // rate budget and drops entries of closed spaces. Hooks in Claude Code / Codex add PRs and pushes.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { checking, exec, hc, home, layout, notify, readTextFile, spaces, terminals, theme, window, writeTextFile } from "herdr";
+import { checking, exec, hc, home, layout, notify, props, readTextFile, spaces, terminals, theme, window, writeTextFile } from "herdr";
 
 const PYTHONS = ["python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"];
 // Relative to the real location of the installed mod symlink.
@@ -120,6 +120,33 @@ function failText(it) {
   return `[ci-watch] ${where}: ${what}.${jobs}${link ? " " + link : ""} Please look into it.`;
 }
 
+// Demo data for screenshots: layout props {"demo": true}. No sync, no network, made-up repositories.
+const DEMO_SPACES = { "demo-api": "api", "demo-web": "web-app" };
+function demoData() {
+  const now = Date.now() / 1000;
+  const pr = (number, repo, branch, state, extra = {}) => ({ number, url: `https://github.com/acme/${repo}/pull/${number}`,
+    title: extra.title ?? branch, state, conflict: Boolean(extra.conflict) });
+  const ok = { state: "success", url: null, failing: [] };
+  const item = (o) => ({ source: "hook", host: "github", sha: "4f2c9a1e", post_merge: null, checks: ok, terminal: "demo-agent",
+    created: now - 3600, ...o, id: `demo-${o.repo}-${o.branch}`, repo: `acme/${o.repo}` });
+  return { items: [
+    item({ space: "demo-api", repo: "billing-api", branch: "fix/invoice-rounding", pr: pr(48, "billing-api", "fix/invoice-rounding", "open"),
+      checks: { state: "failure", url: null, failing: ["test (3.12)", "lint"] }, phase: "checks", result: "failure", changed: now - 240 }),
+    item({ space: "demo-api", repo: "billing-api", branch: "feat/webhooks", pr: pr(51, "billing-api", "feat/webhooks", "open"),
+      checks: { state: "running", url: null, failing: [] }, phase: "checks", result: "running", changed: now - 60 }),
+    item({ space: "demo-api", repo: "billing-api", branch: "chore/deps", pr: pr(46, "billing-api", "chore/deps", "merged"),
+      post_merge: { state: "success", url: null, failing: [] }, phase: "done", result: "success", changed: now - 5400 }),
+    item({ space: "demo-web", repo: "dashboard", branch: "feat/dark-mode", pr: pr(212, "dashboard", "feat/dark-mode", "open", { conflict: true }),
+      phase: "checks", result: "failure", changed: now - 900 }),
+    item({ space: "demo-web", repo: "dashboard", branch: "fix/chart-tooltip", pr: pr(215, "dashboard", "fix/chart-tooltip", "open"),
+      phase: "checks", result: "success", changed: now - 1500 }),
+    item({ space: "demo-web", repo: "dashboard", branch: "release/2.4", pr: pr(209, "dashboard", "release/2.4", "merged"),
+      post_merge: { state: "running", url: null, failing: [] }, phase: "post_merge", result: "running", changed: now - 120 }),
+    item({ space: "demo-web", repo: "design-tokens", branch: "feat/spacing-scale", pr: null, checks: { state: "none", url: null, failing: [] },
+      phase: "pushed", result: "none", source: "cwd", changed: null, created: now - 86400 * 2 }),
+  ], rate: {}, paused_until: null, errors: [], synced_at: now };
+}
+
 export default class CiWatch extends View {
   init(_props, cx) {
     this.data = null;
@@ -132,6 +159,8 @@ export default class CiWatch extends View {
     let saved = null;
     try { saved = JSON.parse(localStorage.getItem("folded") || "null"); } catch {}
     this.folded = new Set(saved ?? []);
+    this.demo = Boolean(props()?.demo ?? _props?.demo);
+    if (this.demo) { this.data = demoData(); this.folded = new Set(); return; }
     if (checking()) return;
     this.sync(cx);
     cx.timer.every(5000, (cx) => {
@@ -142,7 +171,7 @@ export default class CiWatch extends View {
   }
 
   sync(cx) {
-    if (this.loading) return;
+    if (this.demo || this.loading) return;
     this.loading = true;
     this.last = Date.now();
     cx.spawn(async (cx) => {
@@ -182,6 +211,7 @@ export default class CiWatch extends View {
   }
 
   act(cx, args) {
+    if (this.demo) return;
     cx.spawn(async (cx) => {
       try { await core(args); } catch (e) { this.error = String(e.message ?? e); }
       this.last = 0;
@@ -190,6 +220,7 @@ export default class CiWatch extends View {
   }
 
   tell(cx, it) {
+    if (this.demo) { notify({ title: "Sent to the agent", body: "demo", level: "info", timeout: 3000 }); return; }
     cx.spawn(async (cx) => {
       const r = await hc(["send", it.terminal, failText(it)]).catch((e) => ({ code: 1, stderr: String(e) }));
       notify(r.code === 0
@@ -209,8 +240,8 @@ export default class CiWatch extends View {
     if (narrow()) return div().size_full().bg(t.chrome).border_t(1).border_color(t.border);
     const d = this.data;
     const items = d?.items ?? [];
-    const live = new Map(spaces().map((s) => [s.id, s.name]));
-    const termAlive = new Set(terminals().filter((x) => x.state === "live").map((x) => x.address));
+    const live = this.demo ? new Map(Object.entries(DEMO_SPACES)) : new Map(spaces().map((s) => [s.id, s.name]));
+    const termAlive = this.demo ? new Set(["demo-agent"]) : new Set(terminals().filter((x) => x.state === "live").map((x) => x.address));
 
     const groups = new Map();
     for (const it of items) {

@@ -22,7 +22,11 @@ It is three small programs and a mod. No agent or model is involved in watching.
 
 ## Screenshot
 
+![CI Watch in the Herdr sidebar](preview.png)
+
 The sidebar shows the status of each tracked branch and pull request.
+
+Demo mode for screenshots: set `"props": {"demo": true}` on the block in your layout. The block then shows made-up repositories, polls nothing and sends nothing. Herdr keeps an already open mod instance when props change, so give the block a new id to see the change.
 
 ## Requirements
 
