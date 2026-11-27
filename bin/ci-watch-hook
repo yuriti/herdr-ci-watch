@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""PostToolUse hook for Claude Code and Codex Bash commands.
+
+Read a JSON event from stdin and record successful PR, MR and branch pushes.
+Errors are silent, execution is limited to two seconds, and no network is used.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+BUDGET_S = 2.0
+ALARM_S = 1.9
+CI_WATCH_DEFAULT = os.path.expanduser("~/.local/bin/ci-watch")
+MAX_URLS = 3
+
+# --- command detection ---
+CMD_START = r"""(^|[\s;&|(/"'])"""
+GH_PR_CREATE = re.compile(CMD_START + r"gh(\s+-\S+(\s+[^\s-]\S*)?)*\s+pr\s+create\b")
+GH_PR_API = re.compile(CMD_START + r"gh\s+api\b[^;&|]*\/pulls\b")
+GLAB_MR_CREATE = re.compile(CMD_START + r"glab(\s+-\S+(\s+[^\s-]\S*)?)*\s+mr\s+(create|new)\b")
+GIT_PUSH = re.compile(CMD_START + r"git(\s+-\S+(\s+[^\s-]\S*)?)*\s+push\b")
+
+# --- hook-specific detection ---
+HELP = re.compile(r"\s--help\b")
+# PR creation endpoint: .../pulls without a number
+GH_PULLS_ENDPOINT = re.compile(r"""/pulls(?:\?\S*)?(?=\s|["']|$)""")
+GH_METHOD = re.compile(r"(?:-X\s*|--method[=\s]+)([A-Za-z]+)")
+GH_WRITE_FLAG = re.compile(r"\s(?:-[fF]\S*|--field\b|--raw-field\b|--input\b)")
+CD_PREFIX = re.compile(r"""^\s*cd\s+("([^"]+)"|'([^']+)'|(\S+))\s*(&&|;)""")
+SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\||\n")
+REDIRECT_TOKEN = re.compile(r"^\d*[<>]|^&")
+PUSH_VALUE_OPTS = ("-o", "--push-option", "--repo", "--receive-pack", "--exec")
+GIT_VALUE_OPTS = ("-c", "--git-dir", "--work-tree", "--namespace")
+
+PR_URL = re.compile(r"""https?://[^\s"'<>\\)\]]+/pull/\d+\b""")
+MR_URL = re.compile(r"""https?://[^\s"'<>\\)\]]+/-/merge_requests/\d+\b""")
+GIT_FAILURE = re.compile(r"\bfatal:|\berror:|\[rejected\]|\[remote rejected\]")
+
+
+class _Timeout(BaseException):
+    """BaseException avoids being caught by general exception handlers."""
+
+
+class Budget:
+    def __init__(self, seconds: float) -> None:
+        self.deadline = time.monotonic() + seconds
+
+    def left(self) -> float:
+        return self.deadline - time.monotonic()
+
+    def timeout(self) -> float:
+        left = self.left()
+        if left <= 0.05:
+            raise _Timeout()
+        return left
+
+
+def _on_alarm(signum, frame):  # noqa: ARG001
+    raise _Timeout()
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+def _result(data: dict) -> tuple[str, int | None, bool]:
+    """Return output text, exit code or None, and interrupted status."""
+    resp = data.get("tool_response", data.get("tool_output"))
+    exit_code = None
+    interrupted = False
+    if isinstance(resp, dict):
+        for key in ("exit_code", "exitCode", "returncode"):
+            value = resp.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                exit_code = value
+                break
+        interrupted = resp.get("interrupted") is True
+    text = "\n".join(_strings(resp)).replace("\\/", "/")
+    return text, exit_code, interrupted
+
+
+def _effective_cwd(command: str, base: str) -> str:
+    m = CD_PREFIX.match(command)
+    if not m:
+        return base
+    target = os.path.expanduser(m.group(2) or m.group(3) or m.group(4))
+    return os.path.normpath(os.path.join(base, target))
+
+
+def _is_pr_create(seg: str) -> bool:
+    if HELP.search(seg):
+        return False
+    if GH_PR_CREATE.search(seg) or GLAB_MR_CREATE.search(seg):
+        return True
+    if GH_PR_API.search(seg) and GH_PULLS_ENDPOINT.search(seg):
+        method = GH_METHOD.search(seg)
+        if method:
+            return method.group(1).upper() == "POST"
+        return bool(GH_WRITE_FLAG.search(seg))
+    return False
+
+
+def _parse_push(seg: str) -> dict | None:
+    try:
+        tokens = shlex.split(seg)
+    except ValueError:
+        return None
+    git_idx = next((i for i, t in enumerate(tokens) if os.path.basename(t) == "git"), None)
+    if git_idx is None:
+        return None
+    c_dir = None
+    i = git_idx + 1
+    while i < len(tokens) and tokens[i] != "push":
+        if tokens[i] == "-C" and i + 1 < len(tokens):
+            c_dir = tokens[i + 1]
+            i += 2
+        elif tokens[i] in GIT_VALUE_OPTS:
+            i += 2
+        else:
+            i += 1
+    if i >= len(tokens):
+        return None
+    i += 1
+    positional: list[str] = []
+    dry_run = False
+    while i < len(tokens):
+        t = tokens[i]
+        if t in PUSH_VALUE_OPTS:
+            i += 2
+            continue
+        if t in ("-n", "--dry-run"):
+            dry_run = True
+        elif REDIRECT_TOKEN.match(t) or t.startswith("-"):
+            pass
+        else:
+            positional.append(t)
+        i += 1
+    if dry_run:
+        return None
+    return {
+        "cdir": c_dir,
+        "remote": positional[0] if positional else None,
+        "refspec": positional[1] if len(positional) > 1 else None,
+    }
+
+
+def _git(args: list[str], cwd: str, budget: Budget) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=budget.timeout(),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def _push_args(parsed: dict, cwd: str, budget: Budget) -> tuple[str, list[str]] | None:
+    """Return repository directory and ci-watch add arguments, or None."""
+    repo = cwd
+    if parsed["cdir"]:
+        repo = os.path.normpath(os.path.join(cwd, os.path.expanduser(parsed["cdir"])))
+
+    src, dst = "", ""
+    if parsed["refspec"]:
+        src, _, dst = parsed["refspec"].lstrip("+").partition(":")
+    if not src or src == "HEAD":
+        current = _git(["rev-parse", "--abbrev-ref", "HEAD"], repo, budget)
+        if not current or current == "HEAD":
+            return None  # detached HEAD without an explicit target branch
+        src = src or current
+        if src == "HEAD":
+            src = current
+        if not dst:
+            dst = current
+    name = (dst or src).removeprefix("refs/heads/")
+    if not name or name == "HEAD":
+        return None
+
+    sha = _git(["rev-parse", "--verify", "--quiet", f"{src}^{{commit}}"], repo, budget)
+    if not sha:
+        return None
+
+    remote = parsed["remote"]
+    remote_url = None
+    if remote and ("://" in remote or remote.startswith("git@")):
+        remote_url = remote
+    else:
+        remote_url = _git(["remote", "get-url", remote or "origin"], repo, budget)
+
+    args = ["--push", "--branch", name, "--sha", sha]
+    if remote_url:
+        args += ["--remote", remote_url]
+    return repo, args
+
+
+def _ci_watch_add(extra: list[str], term: str, cwd: str, budget: Budget) -> None:
+    binary = os.environ.get("CI_WATCH_BIN") or CI_WATCH_DEFAULT
+    try:
+        subprocess.run(
+            [binary, "add", "--terminal", term, "--cwd", cwd, *extra],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=budget.timeout(),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def handle(data: object, env: dict, budget: Budget) -> None:
+    if not isinstance(data, dict):
+        return
+    tool = data.get("tool_name")
+    if tool is not None and tool != "Bash":
+        return
+    tool_input = data.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str) or not command.strip():
+        return
+    term = (env.get("HC_TERMINAL_ID") or "").strip()
+    if not term:
+        return
+    base = data.get("cwd") or os.getcwd()
+    if not isinstance(base, str):
+        return
+    cwd = _effective_cwd(command, base)
+
+    text, exit_code, interrupted = _result(data)
+    if interrupted or exit_code not in (None, 0):
+        return
+
+    for seg in SEGMENT_SPLIT.split(command):
+        if not seg.strip():
+            continue
+        if _is_pr_create(seg):
+            urls: list[str] = []
+            for m in PR_URL.finditer(text):
+                urls.append(m.group(0))
+            for m in MR_URL.finditer(text):
+                urls.append(m.group(0))
+            seen: list[str] = []
+            for url in urls:
+                if url not in seen:
+                    seen.append(url)
+            for url in seen[:MAX_URLS]:
+                _ci_watch_add(["--url", url], term, cwd, budget)
+        elif GIT_PUSH.search(seg) and not HELP.search(seg):
+            if exit_code is None and GIT_FAILURE.search(text):
+                continue
+            parsed = _parse_push(seg)
+            if parsed is None:
+                continue
+            pushed = _push_args(parsed, cwd, budget)
+            if pushed:
+                repo, push_extra = pushed
+                _ci_watch_add(push_extra, term, repo, budget)
+
+
+def main() -> int:
+    budget = Budget(BUDGET_S)
+    try:
+        signal.signal(signal.SIGALRM, _on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, ALARM_S)
+    except (AttributeError, ValueError, OSError):
+        pass
+    try:
+        data = json.loads(sys.stdin.read())
+        handle(data, dict(os.environ), budget)
+    except BaseException:  # noqa: BLE001 — silence all errors and exit zero
+        pass
+    finally:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        except (AttributeError, ValueError, OSError):
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,12 @@
+{
+  "github_accounts": [
+    {
+      "name": "work",
+      "gh_config_dir": "~/.config/gh-work",
+      "paths": ["~/code/work/*"],
+      "owners": ["my-org"],
+      "ssh_hosts": ["github-work"]
+    }
+  ],
+  "poll": {"active": 20, "open_pr": 60, "idle": 240}
+}

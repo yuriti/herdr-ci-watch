@@ -1,0 +1,899 @@
+#!/usr/bin/env python3
+"""ci-watch: branches, PRs/MRs and pipelines of all open Herdr spaces (core; see ../ci-watch.md).
+
+  ci-watch add --terminal ADDR --cwd DIR (--url PR_URL | --push --branch B --sha SHA [--remote URL])
+  ci-watch sync --spaces FILE|-        JSON {"spaces":[{"id","name","terminals":[{"address","cwd","branch"}]}]}
+  ci-watch remove ID
+  ci-watch clear --space SPACE_ID
+  ci-watch status                      last known state, no network
+
+Every command prints JSON to stdout. Network errors never fail sync; they go to "errors".
+Env: CI_WATCH_HOME, AM_HOME (fallback), CI_WATCH_CONFIG, CI_WATCH_NOW (test clock).
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import copy
+import datetime as dt
+import fcntl
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+
+ACTIVE_POLL = 20          # seconds, while something is running
+IDLE_POLL = 240           # seconds, at rest
+OPEN_PR_POLL = 60         # seconds, open PR/MR waiting for merge: catch the merge and its pipeline quickly
+ERROR_POLL = 60
+SEARCH_EVERY = 12 * 60    # fallback "my PRs" search period
+SEARCH_WINDOW = 24 * 3600
+POST_MERGE_GRACE = 10 * 60   # wait this long for a pipeline to appear after merge
+DISMISS_CAP = 500
+DEFAULT_BRANCHES = {"main", "master"}
+CMD_TIMEOUT = 40
+
+
+# ---------------------------------------------------------------- basics
+def now_ts() -> int:
+    v = os.environ.get("CI_WATCH_NOW")
+    return int(float(v)) if v else int(time.time())
+
+
+def am_home() -> Path:
+    return Path(os.environ.get("CI_WATCH_HOME") or os.environ.get("AM_HOME") or (Path.home() / ".config" / "ci-watch")).expanduser()
+
+
+def state_path() -> Path:
+    return am_home() / "state" / "ci-watch.json"
+
+
+def out(obj, code=0):
+    print(json.dumps(obj, ensure_ascii=False))
+    sys.exit(code)
+
+
+def run(cmd, env=None, cwd=None, timeout=CMD_TIMEOUT):
+    e = dict(os.environ)
+    if env:
+        e.update(env)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, env=e, cwd=cwd, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr.strip()
+    except FileNotFoundError:
+        return 127, "", f"{cmd[0]}: not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{cmd[0]}: timeout after {timeout}s"
+    except OSError as ex:
+        return 126, "", f"{cmd[0]}: {ex}"
+
+
+# ---------------------------------------------------------------- state
+def empty_state():
+    return {"version": 1, "entries": {}, "spaces": {}, "terminal_space": {}, "dismissed": {},
+            "rate": {}, "last_search": {}, "last_sync": None, "last_errors": []}
+
+
+@contextlib.contextmanager
+def locked():
+    p = state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p.parent / "ci-watch.lock", "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def load():
+    st = empty_state()
+    try:
+        data = json.loads(state_path().read_text())
+        if isinstance(data, dict):
+            st.update(data)
+    except FileNotFoundError:
+        pass
+    except (ValueError, OSError):
+        # corrupt file: keep it for inspection, start clean
+        with contextlib.suppress(OSError):
+            state_path().rename(state_path().with_suffix(".json.corrupt"))
+    return st
+
+
+def save(st):
+    p = state_path()
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".ci-watch.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(st, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+# ---------------------------------------------------------------- repo / account detection
+_host_cache: dict = {}
+
+
+def resolve_host(h: str) -> str:
+    h = h.lower()
+    if h in _host_cache:
+        return _host_cache[h]
+    if h.startswith("github"):
+        res = "github.com"
+    elif "." in h:
+        res = h
+    else:  # ssh config alias (e.g. gitlab-work)
+        res = h
+        rc, o, _ = run(["ssh", "-G", h], timeout=5)
+        if rc == 0:
+            m = re.search(r"^hostname (\S+)", o, re.M)
+            if m:
+                res = m.group(1).lower()
+    _host_cache[h] = res
+    return res
+
+
+def parse_remote(url: str):
+    """-> (host, 'owner/name', raw_host) or None"""
+    url = url.strip()
+    for pat in (r"^https?://(?:[^@/]+@)?([^/]+)/(.+?)(?:\.git)?/?$",
+                r"^ssh://(?:[^@/]+@)?([^:/]+)(?::\d+)?/(.+?)(?:\.git)?/?$",
+                r"^(?:[^@/\s]+@)?([^:/\s]+):(.+?)(?:\.git)?/?$"):
+        m = re.match(pat, url)
+        if m:
+            raw, path = m.group(1), m.group(2).strip("/")
+            if "/" not in path or raw.lower().startswith("gitea"):
+                return None  # Gitea is not supported: silently skipped
+            return ("github" if resolve_host(raw) == "github.com" else "gitlab", path,
+                    raw)
+    return None
+
+
+def parse_pr_url(url: str):
+    """-> (host_kind, hostname, repo, number) or None"""
+    m = re.match(r"^https?://([^/]+)/(.+?)/pull/(\d+)", url)
+    if m:
+        return "github", m.group(1).lower(), m.group(2), int(m.group(3))
+    m = re.match(r"^https?://([^/]+)/(.+?)/-/merge_requests/(\d+)", url)
+    if m:
+        return "gitlab", m.group(1).lower(), m.group(2), int(m.group(3))
+    return None
+
+
+def config():
+    path = Path(os.environ.get("CI_WATCH_CONFIG") or (Path.home() / ".config/ci-watch/config.json")).expanduser()
+    try:
+        with path.open() as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def account_for(kind, hostname, repo, cwd=None, raw_host=""):
+    if kind == "gitlab":
+        return hostname
+    owner = repo.split("/")[0].lower()
+    for account in config().get("github_accounts", []):
+        if (any(cwd and fnmatch.fnmatch(os.path.abspath(cwd), os.path.expanduser(pattern))
+                for pattern in account.get("paths", []))
+                or owner in [x.lower() for x in account.get("owners", [])]
+                or raw_host.lower() in [x.lower() for x in account.get("ssh_hosts", [])]):
+            return account["name"]
+    return "default"
+
+
+def gh_env(account):
+    for entry in config().get("github_accounts", []):
+        if entry.get("name") == account and entry.get("gh_config_dir"):
+            return {"GH_CONFIG_DIR": os.path.expanduser(entry["gh_config_dir"])}
+    return {}
+
+
+def local_remote(cwd):
+    rc, o, _ = run(["git", "-C", cwd, "remote", "get-url", "origin"], timeout=10)
+    return o.strip() if rc == 0 and o.strip() else None
+
+
+# ---------------------------------------------------------------- entries
+def make_id(host, repo, branch=None, number=None):
+    return f"{host}:{repo}#{number}" if number else f"{host}:{repo}@{branch}"
+
+
+def new_entry(now, *, host, hostname, account, repo, branch=None, sha=None, source, terminal=None,
+              cwd=None, space=None, number=None, url=None, title=None, state="open"):
+    pr = None
+    if number:
+        pr = {"number": number, "url": url, "title": title or "", "state": state, "merge_sha": None}
+    return {"id": make_id(host, repo, branch, number), "space": space, "terminal": terminal, "cwd": cwd,
+            "source": source, "host": host, "hostname": hostname, "account": account, "repo": repo,
+            "branch": branch, "sha": sha, "pr": pr,
+            "checks": {"state": "none", "url": None, "failing": []}, "post_merge": None,
+            "phase": "pr_open" if number else "pushed", "result": "none", "created": now,
+            "updated": now, "next_poll": now, "merged_at": None, "error": None}
+
+
+def find_entry(st, host, repo, branch=None, number=None, only_unfinished=False):
+    for e in st["entries"].values():
+        if e["host"] != host or e["repo"] != repo:
+            continue
+        if number and e["pr"] and e["pr"]["number"] == number:
+            return e
+        if not number and branch and e["branch"] == branch:
+            if only_unfinished and e["pr"] and e["pr"]["state"] != "open":
+                continue
+            return e
+    return None
+
+
+def put_entry(st, e):
+    st["entries"][e["id"]] = e
+    st["dismissed"].pop(e["id"], None)
+
+
+def adopt_pr(st, e, pr):
+    """Entry learned its PR number: id becomes host:repo#N; merge with an existing entry of that PR."""
+    old = e["id"]
+    e["pr"] = pr
+    new = make_id(e["host"], e["repo"], number=pr["number"])
+    if new == old:
+        return e
+    other = st["entries"].get(new)
+    del st["entries"][old]
+    if other:  # keep the older record, fill gaps from this one
+        for k in ("space", "terminal", "cwd", "branch"):
+            if not other.get(k) and e.get(k):
+                other[k] = e[k]
+        other["pr"] = pr
+        return other
+    e["id"] = new
+    st["entries"][new] = e
+    return e
+
+
+# ---------------------------------------------------------------- state machine
+def derive(e, now, slow=1):
+    pr, c, pm = e["pr"], e["checks"], e["post_merge"]
+    cs = c["state"]
+    by_checks = {"pending": "running", "running": "running", "success": "success", "failure": "failure"}
+    if pr is None or pr["state"] == "open":
+        e["phase"] = "pushed" if pr is None else ("pr_open" if cs == "none" else "checks")
+        e["result"] = by_checks.get(cs, "none")
+        if pr is not None and pr.get("conflict"):
+            e["result"] = "failure"  # a conflict blocks the merge as surely as red checks
+        active = cs in ("pending", "running")
+    elif pr["state"] == "merged":
+        pms = pm["state"] if pm else "none"
+        age = now - (e.get("merged_at") or now)
+        if pms in ("pending", "running"):
+            e["phase"], e["result"], active = "post_merge", "running", True
+        elif pms == "none" and age <= POST_MERGE_GRACE:
+            e["phase"], e["result"], active = "merged", "running", True
+        else:
+            e["phase"], active = "done", False
+            if pms == "failure" or cs == "failure":
+                e["result"] = "failure"
+            elif pms == "success" or (pms == "none" and cs == "success"):
+                e["result"] = "success"
+            else:
+                e["result"] = "none"
+    else:  # closed
+        e["phase"], e["result"], active = "done", "none", False
+    if e["phase"] == "done":
+        e["next_poll"] = None
+    else:
+        open_pr = bool(pr) and pr["state"] == "open"
+        poll = config().get("poll", {})
+        e["next_poll"] = now + (poll.get("active", ACTIVE_POLL) if active else (poll.get("open_pr", OPEN_PR_POLL) if open_pr else poll.get("idle", IDLE_POLL)) * slow)
+
+
+# ---------------------------------------------------------------- GitHub
+GQL_FRAG = """
+fragment R on Commit { oid statusCheckRollup { state contexts(first: 60) { nodes { __typename
+  ... on CheckRun { name status conclusion detailsUrl }
+  ... on StatusContext { context state targetUrl } } } } }
+fragment P on PullRequest { number url title state mergedAt mergeable
+  mergeCommit { ...R }
+  commits(last: 1) { nodes { commit { ...R } } } }
+"""
+
+
+def gq(s):
+    return json.dumps(s)
+
+
+def build_query(entries):
+    parts = []
+    for i, e in enumerate(entries):
+        owner, name = e["repo"].split("/", 1)
+        if e["pr"]:
+            body = f"pullRequest(number: {int(e['pr']['number'])}) {{ ...P }}"
+        else:
+            body = (f"pullRequests(headRefName: {gq(e['branch'])}, first: 1, "
+                    f"orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ ...P }} }} "
+                    f"ref(qualifiedName: {gq('refs/heads/' + e['branch'])}) {{ target {{ ...R }} }}")
+        parts.append(f"e{i}: repository(owner: {gq(owner)}, name: {gq(name)}) {{ {body} }}")
+    return "query { rateLimit { limit remaining resetAt } " + " ".join(parts) + " }\n" + GQL_FRAG
+
+
+def rollup_checks(commit, fallback_url=None):
+    """commit node (with statusCheckRollup) -> checks dict"""
+    roll = (commit or {}).get("statusCheckRollup")
+    if not roll:
+        return {"state": "none", "url": fallback_url, "failing": []}
+    failing, cancelled, in_progress, url = [], [], False, None
+    for n in (roll.get("contexts") or {}).get("nodes") or []:
+        if n.get("__typename") == "CheckRun":
+            name, link, concl = n.get("name"), n.get("detailsUrl"), n.get("conclusion")
+            if n.get("status") == "IN_PROGRESS":
+                in_progress = True
+            if concl in ("FAILURE", "TIMED_OUT", "STARTUP_FAILURE"):
+                failing.append(name)
+                url = url or link
+            elif concl == "CANCELLED":
+                cancelled.append(name)
+        else:
+            name, link = n.get("context"), n.get("targetUrl")
+            if n.get("state") in ("FAILURE", "ERROR"):
+                failing.append(name)
+                url = url or link
+            elif n.get("state") == "PENDING":
+                in_progress = True
+    s = roll.get("state")
+    if s == "SUCCESS":
+        state = "success"
+    elif s in ("FAILURE", "ERROR"):
+        state = "failure" if (failing or not cancelled) else "cancelled"
+    elif s in ("PENDING", "EXPECTED"):
+        state = "running" if in_progress else "pending"
+    else:
+        state = "none"
+    return {"state": state, "url": url or fallback_url, "failing": failing}
+
+
+def pr_from_node(n):
+    st = {"OPEN": "open", "MERGED": "merged", "CLOSED": "closed"}.get(n.get("state"), "open")
+    return {"number": n["number"], "url": n["url"], "title": n.get("title") or "", "state": st,
+            "merge_sha": (n.get("mergeCommit") or {}).get("oid"), "conflict": n.get("mergeable") == "CONFLICTING"}
+
+
+def gh_run_checks(e, sha):
+    rc, o, err = run(["gh", "run", "list", "-R", e["repo"], "--commit", sha, "--json",
+                      "status,conclusion,url,name", "--limit", "20"], env=gh_env(e["account"]))
+    if rc != 0:
+        raise RuntimeError(f"gh run list: {err or rc}")
+    runs = json.loads(o or "[]")
+    if not runs:
+        return {"state": "none", "url": None, "failing": []}
+    failing = [r["name"] for r in runs if r.get("conclusion") in ("failure", "timed_out", "startup_failure")]
+    url = next((r["url"] for r in runs if r.get("conclusion") in ("failure", "timed_out")), runs[0].get("url"))
+    if any(r.get("status") != "completed" for r in runs):
+        state = "running" if any(r.get("status") == "in_progress" for r in runs) else "pending"
+    elif failing:
+        state = "failure"
+    elif all(r.get("conclusion") == "cancelled" for r in runs):
+        state = "cancelled"
+    else:
+        state = "success"
+    return {"state": state, "url": url, "failing": failing}
+
+
+def poll_github(account, entries, errors):
+    """-> ({id: patch}, rate dict|None)"""
+    q = build_query(entries)
+    rc, o, err = run(["gh", "api", "graphql", "-f", f"query={q}"], env=gh_env(account))
+    try:
+        data = json.loads(o) if o.strip() else None
+    except ValueError:
+        data = None
+    if not data or not data.get("data"):
+        msg = err or (json.dumps(data.get("errors"))[:300] if data and data.get("errors") else f"exit {rc}")
+        errors.append({"scope": f"github:{account}", "message": f"graphql: {msg}"})
+        return {}, None
+    d = data["data"]
+    rate = None
+    rl = d.get("rateLimit")
+    if rl:
+        try:
+            reset = int(dt.datetime.fromisoformat(rl["resetAt"].replace("Z", "+00:00")).timestamp())
+        except (ValueError, KeyError):
+            reset = None
+        rate = {"remaining": rl.get("remaining"), "limit": rl.get("limit"), "reset": reset}
+    patches = {}
+    for i, e in enumerate(entries):
+        node = d.get(f"e{i}")
+        if node is None:
+            errors.append({"scope": e["id"], "message": "repository not found or no access"})
+            patches[e["id"]] = {"error": "repository not found or no access"}
+            continue
+        try:
+            patches[e["id"]] = github_patch(e, node)
+        except Exception as ex:  # one broken entry must not hide the others
+            errors.append({"scope": e["id"], "message": str(ex)})
+            patches[e["id"]] = {"error": str(ex)}
+    return patches, rate
+
+
+def github_patch(e, node):
+    pr_node = node.get("pullRequest") if e["pr"] else next(iter((node.get("pullRequests") or {}).get("nodes") or []), None)
+    if pr_node:
+        pr = pr_from_node(pr_node)
+        head = ((pr_node.get("commits") or {}).get("nodes") or [{}])[0].get("commit") or {}
+        patch = {"pr": pr, "sha": head.get("oid") or e["sha"],
+                 "checks": rollup_checks(head, pr["url"] + "/checks"), "post_merge": None}
+        if pr["state"] == "merged":
+            patch["merged_at"] = iso_ts(pr_node.get("mergedAt")) or e.get("merged_at") or now_ts()
+            mc = pr_node.get("mergeCommit")
+            if mc:
+                pm = rollup_checks(mc)
+                if pm["state"] == "none":
+                    pm = gh_run_checks(e, mc["oid"])
+                patch["post_merge"] = {"state": pm["state"], "url": pm["url"], "failing": pm["failing"]}
+        return patch
+    if e["pr"]:
+        raise RuntimeError(f"PR #{e['pr']['number']} not found")
+    ref = node.get("ref")
+    if not ref:  # branch deleted and no PR: nothing left to watch
+        return {"branch_gone": True, "checks": {"state": "none", "url": None, "failing": []}}
+    tgt = ref.get("target") or {}
+    return {"sha": tgt.get("oid") or e["sha"], "checks": rollup_checks(tgt)}
+
+
+def search_github(account, now):
+    since = dt.datetime.fromtimestamp(now - SEARCH_WINDOW, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rc, o, err = run(["gh", "api", "-X", "GET", "search/issues", "-f", f"q=is:pr author:@me updated:>={since}",
+                      "-f", "per_page=50"], env=gh_env(account))
+    if rc != 0:
+        raise RuntimeError(f"gh search: {err or rc}")
+    res = []
+    for it in json.loads(o).get("items", []):
+        m = re.search(r"/repos/(.+)$", it.get("repository_url", ""))
+        if not m:
+            continue
+        merged = bool((it.get("pull_request") or {}).get("merged_at"))
+        res.append({"repo": m.group(1), "number": it["number"], "url": it["html_url"], "title": it.get("title"),
+                    "state": "merged" if merged else ("closed" if it.get("state") == "closed" else "open"),
+                    "merged_at": iso_ts((it.get("pull_request") or {}).get("merged_at"))})
+    return res
+
+
+# ---------------------------------------------------------------- GitLab
+GL_STATUS = {"success": "success", "failed": "failure", "running": "running", "pending": "pending",
+             "created": "pending", "waiting_for_resource": "pending", "preparing": "pending",
+             "scheduled": "pending", "canceled": "cancelled", "canceling": "cancelled",
+             "skipped": "cancelled", "manual": "none"}
+
+
+def glab_api(host, path):
+    rc, o, err = run(["glab", "api", path, "--hostname", host])
+    if rc != 0:
+        if re.search(r"401|unauthori|authenticat|no token|not logged|GITLAB_TOKEN", err, re.I):
+            raise RuntimeError(f"no glab auth for host {host}")
+        raise RuntimeError(f"glab api {path.split('?')[0]}: {err or rc}")
+    return json.loads(o) if o.strip() else None
+
+
+def gl_pipeline_checks(host, proj, p):
+    if not p:
+        return {"state": "none", "url": None, "failing": []}
+    state = GL_STATUS.get(p.get("status"), "none")
+    failing = []
+    if state == "failure" and p.get("id"):
+        with contextlib.suppress(RuntimeError, ValueError):
+            jobs = glab_api(host, f"projects/{proj}/pipelines/{p['id']}/jobs?scope[]=failed&per_page=30") or []
+            failing = [j["name"] for j in jobs]
+    return {"state": state, "url": p.get("web_url"), "failing": failing}
+
+
+def gitlab_patch(e):
+    host, proj = e["hostname"], urllib.parse.quote(e["repo"], safe="")
+    mr = None
+    if e["pr"]:
+        mr = glab_api(host, f"projects/{proj}/merge_requests/{e['pr']['number']}")
+    else:
+        lst = glab_api(host, f"projects/{proj}/merge_requests?source_branch={urllib.parse.quote(e['branch'])}"
+                             "&order_by=updated_at&sort=desc&per_page=1") or []
+        if lst:
+            mr = glab_api(host, f"projects/{proj}/merge_requests/{lst[0]['iid']}")
+    if mr:
+        st = {"opened": "open", "merged": "merged", "closed": "closed", "locked": "open"}.get(mr.get("state"), "open")
+        pr = {"number": mr["iid"], "url": mr["web_url"], "title": mr.get("title") or "", "state": st,
+              "merge_sha": mr.get("merge_commit_sha") or mr.get("squash_commit_sha"),
+              "conflict": bool(mr.get("has_conflicts"))}
+        patch = {"pr": pr, "sha": mr.get("sha") or e["sha"], "post_merge": None,
+                 "checks": gl_pipeline_checks(host, proj, mr.get("head_pipeline"))}
+        if st == "merged":
+            patch["merged_at"] = iso_ts(mr.get("merged_at")) or e.get("merged_at") or now_ts()
+            if pr["merge_sha"]:
+                pl = glab_api(host, f"projects/{proj}/pipelines?sha={pr['merge_sha']}&per_page=1") or []
+                pm = gl_pipeline_checks(host, proj, pl[0] if pl else None)
+                patch["post_merge"] = {"state": pm["state"], "url": pm["url"], "failing": pm["failing"]}
+        return patch
+    pl = glab_api(host, f"projects/{proj}/pipelines?ref={urllib.parse.quote(e['branch'])}&per_page=1") or []
+    return {"checks": gl_pipeline_checks(host, proj, pl[0] if pl else None),
+            "sha": pl[0].get("sha") if pl else e["sha"]}
+
+
+def search_gitlab(host, now):
+    since = dt.datetime.fromtimestamp(now - SEARCH_WINDOW, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    lst = glab_api(host, f"merge_requests?scope=created_by_me&updated_after={since}&per_page=50") or []
+    res = []
+    for it in lst:
+        full = (it.get("references") or {}).get("full", "")
+        if "!" not in full:
+            continue
+        res.append({"repo": full.rsplit("!", 1)[0], "number": it["iid"], "url": it["web_url"],
+                    "title": it.get("title"), "state": {"merged": "merged", "closed": "closed"}.get(it.get("state"), "open"),
+                    "merged_at": iso_ts(it.get("merged_at"))})
+    return res
+
+
+# ---------------------------------------------------------------- commands
+def public_entry(st, e):
+    d = {k: v for k, v in e.items() if k != "merged_at"}
+    d["space_name"] = st["spaces"].get(e["space"]) if e.get("space") else None
+    return d
+
+
+def output(st, errors):
+    rate = {k: {"remaining": v.get("remaining"), "reset": v.get("reset")} for k, v in st["rate"].items()}
+    paused = None
+    now = now_ts()
+    for v in st["rate"].values():
+        if v.get("paused_until") and v["paused_until"] > now:
+            paused = max(paused or 0, v["paused_until"])
+    items = sorted(st["entries"].values(), key=lambda e: (e.get("space") or "~", e["created"], e["id"]))
+    return {"items": [public_entry(st, e) for e in items], "rate": rate, "paused_until": paused,
+            "errors": errors, "synced_at": st.get("last_sync")}
+
+
+def cmd_add(a):
+    now = now_ts()
+    if a.url:
+        p = parse_pr_url(a.url)
+        if not p:
+            out({"error": f"unrecognized PR/MR url: {a.url}"}, 2)
+        kind, hostname, repo, number = p
+        raw = ""
+    else:
+        if not (a.push and a.branch):
+            out({"error": "need --url or --push --branch"}, 2)
+        remote = a.remote or (local_remote(a.cwd) if a.cwd else None)
+        pr = parse_remote(remote) if remote else None
+        if not pr:
+            out({"error": "cannot determine remote (pass --remote or a git --cwd)"}, 2)
+        kind, repo, raw = pr
+        hostname = "github.com" if kind == "github" else resolve_host(raw)
+        number = None
+    account = account_for(kind, hostname, repo, a.cwd, raw)
+    with locked():
+        st = load()
+        if a.url:
+            e = find_entry(st, kind, repo, number=number)
+            if not e and a.branch:  # branch entry of this PR already known
+                e = find_entry(st, kind, repo, branch=a.branch, only_unfinished=True)
+        else:
+            e = find_entry(st, kind, repo, branch=a.branch, only_unfinished=True)
+        added = e is None
+        if added:
+            e = new_entry(now, host=kind, hostname=hostname, account=account, repo=repo, branch=a.branch,
+                          sha=a.sha, source="hook", terminal=a.terminal, cwd=a.cwd, number=number, url=a.url)
+        else:
+            e["terminal"] = a.terminal or e.get("terminal")
+            e["cwd"] = a.cwd or e.get("cwd")
+            e["branch"] = a.branch or e.get("branch")
+            e["sha"] = a.sha or e.get("sha")
+            if a.url and not e["pr"]:
+                e = adopt_pr(st, e, {"number": number, "url": a.url, "title": "", "state": "open", "merge_sha": None})
+        if not e.get("space") and a.terminal:
+            e["space"] = st["terminal_space"].get(a.terminal)
+        e["next_poll"] = now
+        e["updated"] = now
+        put_entry(st, e)
+        save(st)
+        out({"id": e["id"], "added": added, "entry": public_entry(st, e)})
+
+
+def read_spaces(path):
+    try:
+        raw = sys.stdin.read() if path == "-" else Path(path).read_text()
+        data = json.loads(raw)
+        spaces = data["spaces"]
+        assert isinstance(spaces, list)
+        return spaces
+    except Exception as ex:
+        out({"error": f"bad --spaces input: {ex}"}, 2)
+
+
+def gather_cwd_candidates(spaces):
+    """Local git only. -> [{space, terminal, cwd, kind, hostname, repo, raw, branch, sha}]"""
+    cands, cache = [], {}
+    for sp in spaces:
+        for t in sp.get("terminals", []):
+            cwd = t.get("cwd")
+            if not cwd:
+                continue
+            if cwd not in cache:
+                cache[cwd] = _probe_cwd(cwd, t.get("branch"))
+            c = cache[cwd]
+            if c:
+                cands.append({**c, "space": sp["id"], "terminal": t.get("address"), "cwd": cwd})
+    return cands
+
+
+def _probe_cwd(cwd, branch):
+    remote = local_remote(cwd)
+    pr = parse_remote(remote) if remote else None
+    if not pr:
+        return None
+    rc, up, _ = run(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], timeout=10)
+    if rc != 0 or not up.strip():
+        return None  # not pushed
+    up = up.strip()
+    remote_branch = up.split("/", 1)[1] if "/" in up else up
+    if remote_branch in DEFAULT_BRANCHES:
+        return None
+    rc, sha, _ = run(["git", "-C", cwd, "rev-parse", "HEAD"], timeout=10)
+    kind, repo, raw = pr
+    return {"kind": kind, "hostname": "github.com" if kind == "github" else resolve_host(raw), "repo": repo,
+            "raw": raw, "branch": remote_branch, "sha": sha.strip() if rc == 0 else None}
+
+
+def apply_spaces(st, spaces, now):
+    live = {sp["id"] for sp in spaces}
+    st["spaces"] = {sp["id"]: sp.get("name") or sp["id"] for sp in spaces}
+    tsp = {}
+    for sp in spaces:
+        for t in sp.get("terminals", []):
+            if t.get("address"):
+                tsp[t["address"]] = sp["id"]
+    st["terminal_space"] = tsp
+    for e in st["entries"].values():
+        if not e.get("space") and e.get("terminal") in tsp:
+            e["space"] = tsp[e["terminal"]]
+    if live:  # an empty list is more likely a read failure than "all spaces closed"
+        for eid in [k for k, e in st["entries"].items() if e.get("space") and e["space"] != "other" and e["space"] not in live]:
+            del st["entries"][eid]
+    # old "other" entries that are finished
+    for eid in [k for k, e in st["entries"].items()
+                if e.get("space") == "other" and e["phase"] == "done" and now - e["updated"] > SEARCH_WINDOW]:
+        del st["entries"][eid]
+
+
+def apply_candidates(st, cands, now):
+    for c in cands:
+        host = c["kind"]
+        e = find_entry(st, host, c["repo"], branch=c["branch"])
+        if e:
+            e["terminal"] = e.get("terminal") or c["terminal"]
+            e["cwd"] = e.get("cwd") or c["cwd"]
+            if not e.get("space"):
+                e["space"] = c["space"]
+            continue
+        eid = make_id(host, c["repo"], c["branch"])
+        if st["dismissed"].get(eid) == c["sha"]:
+            continue
+        e = new_entry(now, host=host, hostname=c["hostname"],
+                      account=account_for(host, c["hostname"], c["repo"], c["cwd"], c["raw"]), repo=c["repo"],
+                      branch=c["branch"], sha=c["sha"], source="cwd", terminal=c["terminal"], cwd=c["cwd"],
+                      space=c["space"])
+        put_entry(st, e)
+
+
+def slow_factor(st, account, kind):
+    if kind != "github":
+        return 1
+    r = st["rate"].get(f"github:{account}") or {}
+    if r.get("limit") and r.get("remaining") is not None and r["remaining"] / r["limit"] < 0.2:
+        return 2
+    return 1
+
+
+def iso_ts(v):
+    """GitHub/GitLab ISO time -> unix seconds, or None."""
+    if not v:
+        return None
+    try:
+        from datetime import datetime
+        return int(datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
+
+
+def signature(e):
+    """What people see change: phase, result, check/pipeline states, PR state, commit."""
+    return (e.get("phase"), e.get("result"), (e.get("checks") or {}).get("state"),
+            (e.get("post_merge") or {}).get("state"), (e.get("pr") or {}).get("state"),
+            bool((e.get("pr") or {}).get("conflict")), e.get("sha"))
+
+
+def apply_patch(st, e, patch, now):
+    err = patch.get("error")
+    if err:
+        e["error"] = err
+        e["next_poll"] = now + ERROR_POLL
+        e["updated"] = now
+        return
+    e["error"] = None
+    if patch.get("branch_gone"):
+        e["checks"] = patch["checks"]
+        e["phase"], e["result"], e["next_poll"] = "done", "none", None
+        e["updated"] = now
+        return
+    before = signature(e)
+    for k in ("sha", "checks", "post_merge", "merged_at"):
+        if k in patch:
+            e[k] = patch[k]
+    if patch.get("pr"):
+        e = adopt_pr(st, e, patch["pr"])
+    derive(e, now, slow_factor(st, e["account"], e["host"]))
+    e["updated"] = now
+    if signature(e) != before:
+        e["changed"] = now
+
+
+def is_paused(st, kind, account, now):
+    r = st["rate"].get(f"{kind}:{account}") or {}
+    return bool(r.get("paused_until") and r["paused_until"] > now)
+
+
+def cmd_sync(a):
+    spaces = read_spaces(a.spaces)
+    now = now_ts()
+    errors = []
+    cands = gather_cwd_candidates(spaces)
+    with locked():
+        st = load()
+        apply_spaces(st, spaces, now)
+        apply_candidates(st, cands, now)
+        due = [copy.deepcopy(e) for e in st["entries"].values()
+               if e.get("next_poll") is not None and e["next_poll"] <= now]
+        accounts = {(e["host"], e["account"], e["hostname"]) for e in st["entries"].values()}
+        accounts |= {(c["kind"], account_for(c["kind"], c["hostname"], c["repo"], c["cwd"], c["raw"]), c["hostname"])
+                     for c in cands}
+        search_due = [x for x in sorted(accounts)
+                      if now - st["last_search"].get(f"{x[0]}:{x[1]}", 0) >= SEARCH_EVERY
+                      and not is_paused(st, x[0], x[1], now)]
+        for x in search_due:  # mark the attempt up front: a failing search must not be retried every 20 s
+            st["last_search"][f"{x[0]}:{x[1]}"] = now
+        for k, r in st["rate"].items():  # a pause that has expired
+            if r.get("paused_until") and r["paused_until"] <= now:
+                r["paused_until"] = None
+        save(st)
+
+    # ---- network, outside the lock (hooks keep adding meanwhile)
+    patches, rates, found = {}, {}, []
+    groups = {}
+    for e in due:
+        if e["host"] == "github" and is_paused(st, "github", e["account"], now):
+            continue
+        groups.setdefault((e["host"], e["account"]), []).append(e)
+    for (host, account), ents in groups.items():
+        if host == "github":
+            p, rate = poll_github(account, sorted(ents, key=lambda e: e["id"]), errors)
+            patches.update(p)
+            if rate:
+                rates[f"github:{account}"] = rate
+        else:
+            for e in ents:
+                try:
+                    patches[e["id"]] = gitlab_patch(e)
+                except Exception as ex:
+                    errors.append({"scope": e["id"], "message": str(ex)})
+                    patches[e["id"]] = {"error": str(ex)}
+    for kind, account, hostname in search_due:
+        try:
+            for r in (search_github(account, now) if kind == "github" else search_gitlab(hostname, now)):
+                found.append({**r, "kind": kind, "account": account, "hostname": hostname})
+        except Exception as ex:
+            errors.append({"scope": f"search:{kind}:{account}", "message": str(ex)})
+
+    with locked():
+        st = load()
+        apply_spaces(st, spaces, now)
+        for k, rate in rates.items():
+            r = st["rate"].setdefault(k, {})
+            r.update(rate)
+            frac = rate["remaining"] / rate["limit"] if rate.get("limit") and rate.get("remaining") is not None else 1
+            r["paused_until"] = rate.get("reset") if frac < 0.05 else None
+        for eid, patch in patches.items():
+            e = st["entries"].get(eid)
+            if e:
+                apply_patch(st, e, patch, now)
+        repo_space = {}
+        for e in st["entries"].values():
+            if e.get("space") and e["space"] != "other":
+                repo_space.setdefault((e["host"], e["repo"]), e["space"])
+        for r in found:
+            if find_entry(st, r["kind"], r["repo"], number=r["number"]):
+                continue
+            eid = make_id(r["kind"], r["repo"], number=r["number"])
+            if eid in st["dismissed"]:
+                continue
+            e = new_entry(now, host=r["kind"], hostname=r["hostname"], account=r["account"], repo=r["repo"],
+                          source="search", space=repo_space.get((r["kind"], r["repo"]), "other"),
+                          number=r["number"], url=r["url"], title=r["title"], state=r["state"])
+            if r["state"] == "merged":
+                e["merged_at"] = r.get("merged_at") or now
+            put_entry(st, e)
+        st["last_sync"] = now
+        st["last_errors"] = errors
+        res = output(st, errors)
+        save(st)
+    out(res)
+
+
+def cmd_remove(a):
+    with locked():
+        st = load()
+        e = st["entries"].pop(a.id, None)
+        if e:
+            st["dismissed"][e["id"]] = e.get("sha")
+            if len(st["dismissed"]) > DISMISS_CAP:
+                for k in list(st["dismissed"])[:len(st["dismissed"]) - DISMISS_CAP]:
+                    del st["dismissed"][k]
+        save(st)
+    out({"removed": bool(e), "id": a.id})
+
+
+def cmd_clear(a):
+    with locked():
+        st = load()
+        gone = [k for k, e in st["entries"].items() if e.get("space") == a.space]
+        for k in gone:
+            st["dismissed"][k] = st["entries"].pop(k).get("sha")
+        save(st)
+    out({"removed": gone, "space": a.space})
+
+
+def cmd_status(a):
+    with locked():
+        st = load()
+    out(output(st, st.get("last_errors", [])))
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="ci-watch", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("add")
+    p.add_argument("--terminal", default=None)
+    p.add_argument("--cwd", default=None)
+    p.add_argument("--url")
+    p.add_argument("--push", action="store_true")
+    p.add_argument("--branch")
+    p.add_argument("--sha")
+    p.add_argument("--remote")
+    p.set_defaults(fn=cmd_add)
+    p = sub.add_parser("sync")
+    p.add_argument("--spaces", required=True)
+    p.set_defaults(fn=cmd_sync)
+    p = sub.add_parser("remove")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_remove)
+    p = sub.add_parser("clear")
+    p.add_argument("--space", required=True)
+    p.set_defaults(fn=cmd_clear)
+    p = sub.add_parser("status")
+    p.set_defaults(fn=cmd_status)
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as ex:
+        if ex.code not in (0, None):
+            out({"error": "usage"}, 2)
+        raise
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

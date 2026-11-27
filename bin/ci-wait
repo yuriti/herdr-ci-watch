@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""ci-wait: wait for a PR/MR or pushed branch to finish CI, using ci-watch's state (no GitHub/GitLab calls of its own).
+
+  ci-wait <pr/mr url | entry id | branch> [--timeout SECONDS] [--interval SECONDS]
+
+Use instead of `gh pr checks --watch` / `glab ci status --live`: the CI Watch sidebar already polls within a
+rate budget, so agents waiting this way cost nothing extra. If nobody synced for a while (Herdr window hidden),
+ci-wait runs one `ci-watch sync` with the last spaces snapshot itself.
+
+Exit: 0 success, 1 failure, 2 not tracked / timeout / ci-watch unavailable. Prints one JSON line with the entry.
+Best run in the background: hc run --bg --name ci -- ci-wait <url>
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+AM_HOME = os.path.expanduser(os.environ.get("CI_WATCH_HOME") or os.environ.get("AM_HOME") or "~/.config/ci-watch")
+CI_WATCH = os.environ.get("CI_WATCH_BIN", os.path.expanduser("~/.local/bin/ci-watch"))
+SPACES = os.path.join(AM_HOME, "state", "ci-watch-spaces.json")
+STALE_S = 90
+NOT_TRACKED_S = 180  # the hook or discovery should have added it by then
+
+
+def core(*args: str) -> dict:
+    r = subprocess.run([sys.executable, "-I", CI_WATCH, *args], capture_output=True, text=True, timeout=120)
+    data = json.loads(r.stdout or "null")
+    if not isinstance(data, dict) or data.get("error"):
+        raise RuntimeError((data or {}).get("error") or r.stderr.strip() or "ci-watch failed")
+    return data
+
+
+def match(item: dict, key: str) -> bool:
+    pr = item.get("pr") or {}
+    return key in (item.get("id"), pr.get("url"), item.get("branch")) or (
+        bool(pr.get("url")) and key.rstrip("/").endswith(pr["url"].rstrip("/").split("://", 1)[-1]))
+
+
+def newest(items: list[dict]) -> float:
+    return max((i.get("updated") or 0 for i in items), default=0)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("key")
+    ap.add_argument("--timeout", type=float, default=3600)
+    ap.add_argument("--interval", type=float, default=15)
+    a = ap.parse_args()
+    start = time.time()
+    deadline = start + a.timeout
+    last_sync = 0.0
+    seen = False
+    while True:
+        try:
+            data = core("status")
+            items = data.get("items") or []
+            synced = data.get("synced_at") or newest(items)
+            if time.time() - synced > STALE_S and time.time() - last_sync > STALE_S and os.path.exists(SPACES):
+                data = core("sync", "--spaces", SPACES)
+                items = data.get("items") or []
+                last_sync = time.time()
+        except Exception as e:  # noqa: BLE001 — report and stop: nothing sensible to wait on
+            print(json.dumps({"error": f"ci-watch unavailable: {e}"}))
+            return 2
+        item = next((i for i in items if match(i, a.key)), None)
+        if item:
+            seen = True
+            if item.get("result") in ("success", "failure") and item.get("phase") == "done":
+                print(json.dumps(item, ensure_ascii=False))
+                return 0 if item["result"] == "success" else 1
+        elif seen:
+            print(json.dumps({"error": "entry removed (space closed or removed by hand)", "key": a.key}))
+            return 2
+        if time.time() >= deadline or (not seen and time.time() - start > NOT_TRACKED_S):
+            print(json.dumps({"error": "timeout" if item else "not tracked", "key": a.key, "item": item}, ensure_ascii=False))
+            return 2
+        time.sleep(a.interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
